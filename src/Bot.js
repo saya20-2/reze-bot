@@ -76,12 +76,12 @@ class MyBot extends Client {
     this.applyPresence(true);
     setInterval(() => this.applyPresence(true), 3600000).unref();
 
-    let lastTick = Date.now();
+    let lastTick = performance.now();
     setInterval(() => {
         const now = Date.now();
         const lag = now - lastTick - 1000;
         lastTick = now;
-        if (lag > 500) console.warn(`[Loop] Event loop was blocked for ~${lag}ms`);
+        if (lag > 1000) console.warn(`[Loop] Event loop was blocked for ~${lag}ms`);
     }, 1000).unref();
 });
 
