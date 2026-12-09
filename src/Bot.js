@@ -24,7 +24,7 @@ class MyBot extends Client {
                 GatewayIntentBits.GuildPresences,
                 GatewayIntentBits.GuildMembers
             ],
-            partials: [Partials.Channel],
+            partials: [Partials.Channel, Partials.Message],
             presence: {activities: [defaultActivity()]}
         });
 
@@ -145,6 +145,12 @@ class MyBot extends Client {
         if (message.guild === null) {
             this.modmail.handleDM(message);
         }
+    });
+
+    // Scammers post text-only messages, then edit them to add scam images;
+    // rescan edits so image-adding edits are caught too.
+    this.on('messageUpdate', async (oldMessage, newMessage) => {
+        await this.autoMod.handleMessageUpdate(oldMessage, newMessage);
     });
 }
 }

@@ -317,6 +317,183 @@ class AutoModManager {
         return found;
     }
 
+    createScanContext() {
+        const manager = this;
+        const matched = new Map();
+        const sources = new Set();
+
+        return {
+            matched,
+            sources,
+
+            addMatches(found, source) {
+                for (const [keyword, weight] of found) {
+                    matched.set(keyword, weight);
+                }
+
+                if (found.size > 0) sources.add(source);
+            },
+
+            evaluate(extra = new Map()) {
+                return manager.meetsThreshold(
+                    new Map([...matched, ...extra])
+                );
+            }
+        };
+    }
+
+    async scanImageAttachments(message, context, attachments = null) {
+        if (!message.member) return null;
+
+        const targets = attachments
+            ? [...attachments]
+            : [...message.attachments.values()];
+
+        if (targets.length === 0) return null;
+
+        let ocrElapsedMs = null;
+
+        for (const attachment of targets) {
+            if (!this.isImage(attachment.contentType)) continue;
+            if (attachment.size > MAX_IMAGE_BYTES) continue;
+            if (context.evaluate()) break;
+
+            let buffer;
+
+            try {
+                buffer = await this.downloadImage(attachment.url);
+            } catch (error) {
+                console.error(
+                    '[AutoMod] Image download error:',
+                    error.message
+                );
+                continue;
+            }
+
+            if (await this.hasExcludedAspectRatio(buffer)) {
+                if (VERBOSE) {
+                    console.log(
+                        `[AutoMod] Skipped image from ${message.author.tag}: excluded 16:9 aspect ratio`
+                    );
+                }
+                continue;
+            }
+
+            const imageStats = await this.analyzeImage(buffer)
+                .catch(() => null);
+
+            const darkScreenshot = imageStats
+                ? this.looksLikeDarkScreenshot(imageStats)
+                : false;
+
+            if (!darkScreenshot) {
+                if (VERBOSE && imageStats) {
+                    console.log(
+                        `[AutoMod] Skipped image from ${message.author.tag}: not a dark screenshot (mean ${imageStats.mean.toFixed(0)}, dark ${imageStats.darkFraction.toFixed(2)})`
+                    );
+                }
+                continue;
+            }
+
+            const ocrResult = await this.runOCR(
+                buffer,
+                context.evaluate
+            );
+            const found = ocrResult?.keywords || new Map();
+
+            ocrElapsedMs = Math.max(
+                0,
+                Date.now() - (message.createdTimestamp || Date.now())
+            );
+
+            context.addMatches(found, 'image');
+
+            if (found.size > 0) {
+                console.log(
+                    `[AutoMod OCR] ${message.author.tag}: ${[...found.keys()].join(', ')}`
+                );
+            }
+        }
+
+        return ocrElapsedMs;
+    }
+
+    async processOcrDetections(message, context, ocrElapsedMs) {
+        const userId = message.author.id;
+        const { matched, sources } = context;
+
+        const allKeywords = [...matched.keys()];
+
+        const qualifyingOcrDetection =
+            sources.has('image') && this.meetsThreshold(matched);
+
+        if (!qualifyingOcrDetection) return false;
+
+        const tracking = this.trackOcrSpam(userId);
+
+        const logMessage = [
+            '[AutoMod] Qualifying OCR spam detection',
+            `User: ${message.author.tag} (${userId})`,
+            `Matched keywords: ${allKeywords.join(', ')}`,
+            `Matches: ${allKeywords.length} (needs ${this.config.keywordThreshold}, or ${this.config.specificKeywordThreshold} specific)`,
+            `Qualifying instances: ${tracking.count}/${this.config.ocrSpamInstanceThreshold}`,
+            `OCR elapsed: ${ocrElapsedMs !== null
+                ? `${(ocrElapsedMs / 1000).toFixed(2)} seconds`
+                : 'N/A'}`
+        ].join('\n');
+
+        console.log(logMessage);
+        await this.sendLog(message.guild, logMessage);
+
+        if (tracking.qualifies) {
+            await this.executeBan(message, [
+                `Repeated OCR spam (${tracking.count} qualifying instances)`,
+                `Keywords: ${allKeywords.join(', ')}`
+            ]);
+
+            this.userOcrTracker.delete(userId);
+            return true;
+        }
+
+        return false;
+    }
+
+    async handleMessageUpdate(oldMessage, newMessage) {
+        if (!newMessage?.guild || newMessage.author?.bot) return;
+        if (!newMessage.member) return;
+        if (this.isExempt(newMessage.member)) return;
+
+        const previousAttachments =
+            oldMessage && !oldMessage.partial
+                ? oldMessage.attachments
+                : null;
+
+        const newlyAddedImages = [...newMessage.attachments.values()]
+            .filter(attachment =>
+                this.isImage(attachment.contentType) &&
+                (!previousAttachments ||
+                    !previousAttachments.has(attachment.id))
+            );
+
+        if (newlyAddedImages.length === 0) return;
+
+        if (VERBOSE) {
+            console.log(
+                `[AutoMod] ${newMessage.author.tag} edited a message to add ${newlyAddedImages.length} image(s); rescanning`
+            );
+        }
+
+        const context = this.createScanContext();
+
+        const ocrElapsedMs = await this.scanImageAttachments(
+            newMessage,
+            context,
+            newlyAddedImages
+        );
+
+        await this.processOcrDetections(newMessage, context, ocrElapsedMs);
+    }
+
     async handleMessage(message) {
         if (!message.guild || message.author.bot) return;
         if (this.isExempt(message.member)) return;
@@ -339,118 +516,21 @@ class AutoModManager {
             accountAgeDays < this.config.accountAgeDaysThreshold ||
             joinTimeMinutes < this.config.joinTimeMinutesThreshold;
 
-        const matched = new Map();
-        const sources = new Set();
-
-        const addMatches = (found, source) => {
-            for (const [keyword, weight] of found) {
-                matched.set(keyword, weight);
-            }
-
-            if (found.size > 0) sources.add(source);
-        };
-
         const linkMatches = message.content.match(/(https?:\/\/[^\s]+)/gi);
         const hasLink = linkMatches && linkMatches.length > 0;
         const hasMassMention =
             message.mentions.everyone || message.mentionEveryone;
 
-        const evaluate = (extra = new Map()) =>
-            this.meetsThreshold(new Map([...matched, ...extra]));
+        const context = this.createScanContext();
 
-        if (message.attachments.size > 0 && message.member) {
-            for (const [, attachment] of message.attachments) {
-                if (!this.isImage(attachment.contentType)) continue;
-                if (attachment.size > MAX_IMAGE_BYTES) continue;
-                if (evaluate()) break;
+        ocrElapsedMs = await this.scanImageAttachments(message, context);
 
-                let buffer;
-
-                try {
-                    buffer = await this.downloadImage(attachment.url);
-                } catch (error) {
-                    console.error(
-                        '[AutoMod] Image download error:',
-                        error.message
-                    );
-                    continue;
-                }
-
-                if (await this.hasExcludedAspectRatio(buffer)) {
-                    if (VERBOSE) {
-                        console.log(
-                            `[AutoMod] Skipped image from ${message.author.tag}: excluded 16:9 aspect ratio`
-                        );
-                    }
-                    continue;
-                }
-
-                const imageStats = await this.analyzeImage(buffer)
-                    .catch(() => null);
-
-                const darkScreenshot = imageStats
-                    ? this.looksLikeDarkScreenshot(imageStats)
-                    : false;
-
-                if (!darkScreenshot) {
-                    if (VERBOSE && imageStats) {
-                        console.log(
-                            `[AutoMod] Skipped image from ${message.author.tag}: not a dark screenshot (mean ${imageStats.mean.toFixed(0)}, dark ${imageStats.darkFraction.toFixed(2)})`
-                        );
-                    }
-                    continue;
-                }
-
-                const ocrResult = await this.runOCR(buffer, evaluate);
-                const found = ocrResult?.keywords || new Map();
-
-                ocrElapsedMs = Math.max(
-                    0,
-                    Date.now() - (message.createdTimestamp || now)
-                );
-
-                addMatches(found, 'image');
-
-                if (found.size > 0) {
-                    console.log(
-                        `[AutoMod OCR] ${message.author.tag}: ${[...found.keys()].join(', ')}`
-                    );
-                }
-            }
-        }
-
-        const allKeywords = [...matched.keys()];
-
-        const qualifyingOcrDetection =
-            sources.has('image') && this.meetsThreshold(matched);
-
-        if (qualifyingOcrDetection) {
-            const tracking = this.trackOcrSpam(userId);
-
-            const logMessage = [
-                '[AutoMod] Qualifying OCR spam detection',
-                `User: ${message.author.tag} (${userId})`,
-                `Matched keywords: ${allKeywords.join(', ')}`,
-                `Matches: ${allKeywords.length} (needs ${this.config.keywordThreshold}, or ${this.config.specificKeywordThreshold} specific)`,
-                `Qualifying instances: ${tracking.count}/${this.config.ocrSpamInstanceThreshold}`,
-                `OCR elapsed: ${ocrElapsedMs !== null
-                    ? `${(ocrElapsedMs / 1000).toFixed(2)} seconds`
-                    : 'N/A'}`
-            ].join('\n');
-
-            console.log(logMessage);
-            await this.sendLog(message.guild, logMessage);
-
-            if (tracking.qualifies) {
-                await this.executeBan(message, [
-                    `Repeated OCR spam (${tracking.count} qualifying instances)`,
-                    `Keywords: ${allKeywords.join(', ')}`
-                ]);
-
-                this.userOcrTracker.delete(userId);
-                return;
-            }
-        }
+        const banned = await this.processOcrDetections(
+            message,
+            context,
+            ocrElapsedMs
+        );
+        if (banned) return;
 
         if (isNewOrRecent && hasMassMention) {
             await this.executeBan(message, [
