@@ -156,6 +156,33 @@ async handleDM(message) {
 }
 }
 
+async closeTicket(channel, userId, staffTag) {
+    if (this.locks.has(userId)) return false;
+    this.locks.add(userId);
+
+    try {
+        const user = await this.client.users.fetch(userId);
+        await user.send({
+            content: "Ticket has been closed, DM again to open a new one!",
+            files: ['./assets/reze_bye.gif']
+        });
+    } catch (e) {
+        console.log('DM failed');
+    }
+
+    setTimeout(async () => {
+        try {
+            await channel.delete(`Ticket closed by ${staffTag}`);
+        } catch (err) {
+            console.error('Failed to delete channel:', err);
+        }
+        this.locks.delete(userId);
+        this.activeTickets.delete(userId);
+    }, 5000);
+
+    return true;
+}
+
 async forwardMessage(channel, message) {
     await channel.send(`**${message.author.username}:** ${message.content}`);
     if (message.attachments.size > 0) {

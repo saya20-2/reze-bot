@@ -86,6 +86,21 @@ class MyBot extends Client {
 });
 
     this.on('interactionCreate', async (interaction) => {
+        if (interaction.isAutocomplete()) {
+            const command = this.commands.get(interaction.commandName);
+            if (!command?.autocomplete) return;
+
+            try {
+                await command.autocomplete(interaction);
+            } catch (error) {
+                console.error(
+                    `Autocomplete Error (${interaction.commandName}):`,
+                    error
+                );
+            }
+            return;
+        }
+
         if (!interaction.isChatInputCommand()) return;
 
         const command = this.commands.get(interaction.commandName);

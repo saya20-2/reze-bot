@@ -21,33 +21,12 @@ module.exports = {
             return interaction.reply({ content: "Already closing", ephemeral: true});
         }
         
-        interaction.client.modmail.locks.add(userId);
         await interaction.deferReply();
+        interaction.client.modmail.closeTicket(interaction.channel, userId, interaction.user.tag);
 
         await interaction.editReply({
             content: "Ticket closing in 5 seconds...",
             files: ['./assets/reze_bye.gif']
         });
-
-        try {
-            const user = await interaction.client.users.fetch(userId);
-            await user.send({
-                content: "Ticket has been closed, DM again to open a new one!",
-                files: ['./assets/reze_bye.gif']
-            });
-        } catch (e) {
-            console.log('DM failed');
-        }
-        
-        setTimeout(async () => {
-        try {
-            await interaction.channel.delete(`Ticket closed by ${interaction.user.tag}`);
-            interaction.client.modmail.locks.delete(userId);
-        } catch (err) {
-            console.error('Failed to delete channel:', err);
-            interaction.client.modmail.locks.delete(userId);
-        }
-    }, 5000);
-        
     }
 };
