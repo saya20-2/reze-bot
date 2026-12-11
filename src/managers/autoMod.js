@@ -28,6 +28,8 @@ class AutoModManager {
         this.activeOcr = 0;
         this.pendingOcr = 0;
         this.userOcrTracker = new Map();
+        this.oldEditTracker = new Map();
+        this.oldEditAlertCooldowns = new Map();
 
         this.config = {
             accountAgeDaysThreshold: 3,
@@ -35,6 +37,10 @@ class AutoModManager {
             keywordThreshold: 5,
             ocrSpamInstanceThreshold: 3,
             ocrSpamWindowMs: 10 * 60 * 1000,
+            oldEditAgeMs: 7 * 24 * 60 * 60 * 1000,
+            oldEditThreshold: 5,
+            oldEditWindowMs: 30 * 60 * 1000,
+            oldEditAlertCooldownMs: 60 * 60 * 1000,
 
             specificKeywords: [
                 'mrbeast',
@@ -458,7 +464,138 @@ class AutoModManager {
         return false;
     }
 
+    trackOldMessageEdit(oldMessage, newMessage) {
+        try {
+            if (!newMessage?.guild || newMessage.author?.bot) return;
+            if (!newMessage.channel) return;
+            if (oldMessage?.partial) return;
+
+            const ageMs = Date.now() - newMessage.createdTimestamp;
+            if (ageMs <= this.config.oldEditAgeMs) return;
+
+            if (this.isExempt(newMessage.member)) return;
+
+            const userId = newMessage.author.id;
+            const now = Date.now();
+
+            const events = (this.oldEditTracker.get(userId) || [])
+                .filter(event => now - event.timestamp <= this.config.oldEditWindowMs);
+
+            if (!events.some(event => event.messageId === newMessage.id)) {
+                events.push({
+                    timestamp: now,
+                    messageId: newMessage.id,
+                    channelId: newMessage.channel.id,
+                    channelName: newMessage.channel.name || 'unknown',
+                    ageDays: Math.floor(ageMs / (24 * 60 * 60 * 1000)),
+                    preview: (newMessage.content || '').slice(0, 120),
+                    hadEmbeds: (newMessage.embeds?.length || 0) > 0,
+                    links: (newMessage.content.match(/https?:\/\/[^\s]+/gi) || []).slice(0, 3)
+                });
+            }
+
+            if (events.length < this.config.oldEditThreshold) {
+                this.oldEditTracker.set(userId, events);
+                return;
+            }
+
+            const lastAlertAt = this.oldEditAlertCooldowns.get(userId);
+            if (lastAlertAt && now - lastAlertAt < this.config.oldEditAlertCooldownMs) {
+                this.oldEditTracker.delete(userId);
+                return;
+            }
+
+            this.oldEditAlertCooldowns.set(userId, now);
+            this.oldEditTracker.delete(userId);
+
+            this.sendOldEditAlert(newMessage.guild, newMessage.author, events)
+                .catch(error => {
+                    console.error('[AutoMod] Failed to send old-edit alert:', error);
+                });
+        } catch (error) {
+            console.error('[AutoMod] Old-message edit tracking error:', error);
+        }
+    }
+
+    async sendOldEditAlert(guild, author, events) {
+        const channelId = process.env.AUTOMOD_LOG_CHANNEL_ID;
+        if (!channelId) return;
+
+        const channel = guild.channels.cache.get(channelId) ||
+            await guild.channels.fetch(channelId).catch(() => null);
+
+        if (!channel || !channel.isTextBased()) return;
+
+        const sampleLimit = 10;
+        const sampleLines = events.slice(0, sampleLimit).map(event => {
+            const messageLink = `https://discord.com/channels/${guild.id}/${event.channelId}/${event.messageId}`;
+            const flags = [];
+
+            if (event.hadEmbeds) flags.push('embeds');
+            if (event.links.length > 0) flags.push(`links: ${event.links.join(' ')}`);
+
+            const flagText = flags.length > 0 ? ` [${flags.join(' | ')}]` : '';
+            const preview = event.preview
+                ? ` - ${event.preview.replace(/\s+/g, ' ')}`
+                : '';
+
+            return `<#${event.channelId}> | ${event.ageDays}d old | ${messageLink}${flagText}${preview}`;
+        });
+
+        if (events.length > sampleLimit) {
+            sampleLines.push(`...and ${events.length - sampleLimit} more`);
+        }
+
+        const header =
+            `<@${author.id}> edited **${events.length}** messages that were each older than 7 days.`;
+
+        let description = header;
+        let lines = sampleLines;
+
+        while (
+            lines.length > 0 &&
+            `${header}\n\n${lines.join('\n')}`.length > 4000
+        ) {
+            lines = lines.slice(0, -1);
+        }
+
+        description = lines.length > 0
+            ? `${header}\n\n${lines.join('\n')}`
+            : header;
+
+        if (description.length > 4096) {
+            description = `${description.slice(0, 4090)}...`;
+        }
+
+        const incubatorRoleId = process.env.INCUBATOR_ROLE_ID;
+
+        const payload = {
+            allowedMentions: {
+                parse: [],
+                ...(incubatorRoleId ? { roles: [incubatorRoleId] } : {})
+            },
+            embeds: [{
+                title: '\u26a0\ufe0f Mass edit of old messages',
+                description,
+                color: 0xffa500,
+                footer: { text: `User ID: ${author.id}` },
+                timestamp: new Date().toISOString()
+            }]
+        };
+
+        if (incubatorRoleId) {
+            payload.content = `<@&${incubatorRoleId}>`;
+        }
+
+        console.log(
+            `[AutoMod] Alerting about mass old-message edits by ${author.tag} (${author.id}): ${events.length} messages`
+        );
+
+        await channel.send(payload);
+    }
+
     async handleMessageUpdate(oldMessage, newMessage) {
+        this.trackOldMessageEdit(oldMessage, newMessage);
         if (!newMessage?.guild || newMessage.author?.bot) return;
         if (!newMessage.member) return;
         if (this.isExempt(newMessage.member)) return;

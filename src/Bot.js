@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const ModMailManager = require('./managers/modMail');
 const AutoModManager = require('./managers/autoMod');
+const MessageIndex = require('./managers/messageIndex');
 const callResponseCooldown = new Map();
 const defaultActivity = () => ({
     name: process.env.NODE_ENV === 'production'
@@ -33,6 +34,9 @@ class MyBot extends Client {
         this.modMailManager = this.modmail;
         this.lavalinkManager = new LavalinkManager(this);
         this.autoMod = new AutoModManager(this);
+        this.messageIndex = new MessageIndex(
+            path.join(__dirname, '..', 'data', 'message-index.json')
+        );
         this.on('shardReady', () => this.updatePresence(true));
         this.on('shardResume', () => this.updatePresence(true));
         
@@ -126,6 +130,7 @@ class MyBot extends Client {
     });
 
     this.on('messageCreate', async (message) => {
+        this.messageIndex.record(message);
         await this.autoMod.handleMessage(message);
         if (message.author.bot) return;
         const callResponse = {
@@ -165,6 +170,7 @@ class MyBot extends Client {
     // Scammers post text-only messages, then edit them to add scam images;
     // rescan edits so image-adding edits are caught too.
     this.on('messageUpdate', async (oldMessage, newMessage) => {
+        this.messageIndex.recordUpdate(newMessage);
         await this.autoMod.handleMessageUpdate(oldMessage, newMessage);
     });
 }
