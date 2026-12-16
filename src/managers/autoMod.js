@@ -56,7 +56,22 @@ class AutoModManager {
                 'bnb',
                 'hyperliquid',
                 'unrealized pnl',
-                'you could have made'
+                'you could have made',
+                'perp trading',
+                'spot trading',
+                'gas fees',
+                'diamond hands',
+                'liquidated',
+                'recap',
+                'total volume',
+                'global rank',
+                'best month',
+                'worst month',
+                'longest streak',
+                'record day',
+                'total trades',
+                'top asset',
+                'trading style'
             ],
 
             // only exact matches are logged (not i.e. eth in something)
@@ -64,11 +79,35 @@ class AutoModManager {
 
             specificKeywordThreshold: 3,
 
+            contextualKeywords: [
+                'recap',
+                'total volume',
+                'global rank',
+                'best month',
+                'worst month',
+                'longest streak',
+                'record day',
+                'total trades',
+                'top asset',
+                'trading style'
+            ],
+            contextAnchors: [
+                'hyperliquid',
+                'perp trading',
+                'spot trading',
+                'gas fees',
+                'diamond hands',
+                'liquidated',
+                'unrealized pnl'
+            ],
+
             genericKeywords: ['claim', 'withdraw'],
 
             keywordAliases: {
                 mrbeast: ['mbeast'],
-                'you could have made': ["you could've made"]
+                'you could have made': ["you could've made"],
+                // tesseract misreads this one on the recap card
+                liquidated: ['ligudated', 'liquidted']
             },
 
             darkImage: {
@@ -192,7 +231,17 @@ class AutoModManager {
         };
     }
 
-    meetsThreshold(keywords) {
+    meetsThreshold(detected) {
+        const hasAnchor = this.config.contextAnchors
+            .some(keyword => detected.has(keyword));
+
+        // generic stat labels are ignored unless a crypto anchor is present
+        const keywords = hasAnchor
+            ? detected
+            : new Map([...detected].filter(([keyword]) =>
+                !this.config.contextualKeywords.includes(keyword)
+            ));
+
         const specific = [...keywords.keys()]
             .filter(keyword => this.config.specificKeywords.includes(keyword))
             .length;
