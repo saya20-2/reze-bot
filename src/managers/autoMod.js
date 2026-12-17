@@ -20,6 +20,11 @@ const VERBOSE = process.env.AUTOMOD_DEBUG === 'true';
 const execFileAsync = promisify(execFile);
 const OCR_CONFIDENCE = { specific: 40, generic: 65 };
 
+// "$" + 2-5 UPPERCASE letters ($HYPE, $SOL, $BTC). Case-sensitive on purpose, so it has
+// to run on the raw message / OCR text, never on the lowercased copies used for keywords.
+const CASHTAG_REGEX = /(?<![A-Za-z0-9$])\$[A-Z]{2,5}(?![A-Za-z0-9])/;
+const CASHTAG_KEYWORD = 'cashtag ($TICKER)';
+
 class AutoModManager {
     constructor(client) {
         this.client = client;
@@ -57,11 +62,16 @@ class AutoModManager {
                 'hyperliquid',
                 'unrealized pnl',
                 'you could have made',
+
+                // fake "trading year recap" cards (HyperLiquid 2026 Recap etc.).
+                // crypto-specific phrases: these count like any other specific keyword
                 'perp trading',
                 'spot trading',
                 'gas fees',
                 'diamond hands',
                 'liquidated',
+
+                // generic stat-card labels (see contextualKeywords)
                 'recap',
                 'total volume',
                 'global rank',
@@ -76,10 +86,10 @@ class AutoModManager {
 
             // only exact matches are logged (not i.e. eth in something)
             exactKeywords: ['eth', 'bnb'],
-
             specificKeywordThreshold: 3,
-
-            contextualKeywords: [
+            patternKeywords: [CASHTAG_KEYWORD],
+            instantBanKeywords: ['hyperliquid'],
+            contextualKeywords: [ // only bans in combination w crypto
                 'recap',
                 'total volume',
                 'global rank',
@@ -231,11 +241,26 @@ class AutoModManager {
         };
     }
 
-    meetsThreshold(detected) {
-        const hasAnchor = this.config.contextAnchors
-            .some(keyword => detected.has(keyword));
+    hasInstantBanKeyword(keywords) {
+        // works for both a Map of keyword -> weight and a Set of keywords
+        return [...keywords.keys()].some(keyword =>
+            this.config.instantBanKeywords.includes(keyword)
+        );
+    }
 
-        // generic stat labels are ignored unless a crypto anchor is present
+    // keywords that come from the message text itself (currently only cashtags)
+    findTextKeywords(text) {
+        const found = new Map();
+        if (text && CASHTAG_REGEX.test(text)) found.set(CASHTAG_KEYWORD, 2);
+        return found;
+    }
+
+    meetsThreshold(detected) {
+        const hasAnchor = [
+            ...this.config.contextAnchors,
+            ...this.config.patternKeywords
+        ].some(keyword => detected.has(keyword));
+
         const keywords = hasAnchor
             ? detected
             : new Map([...detected].filter(([keyword]) =>
@@ -243,7 +268,10 @@ class AutoModManager {
             ));
 
         const specific = [...keywords.keys()]
-            .filter(keyword => this.config.specificKeywords.includes(keyword))
+            .filter(keyword =>
+                this.config.specificKeywords.includes(keyword) ||
+                this.config.patternKeywords.includes(keyword)
+            )
             .length;
 
         return specific >= 1 && (
@@ -274,6 +302,13 @@ class AutoModManager {
                 confidence < 0
             ) continue;
 
+            if (
+                confidence >= OCR_CONFIDENCE.specific &&
+                CASHTAG_REGEX.test(rawWord)
+            ) {
+                found.set(CASHTAG_KEYWORD, 2);
+            }
+
             const lineKey = columns.slice(1, 5).join(':');
 
             if (!lines.has(lineKey)) {
@@ -286,9 +321,6 @@ class AutoModManager {
             });
         }
 
-        // mode: 'exact'   = one whole OCR word must equal the keyword (tickers like eth, bnb)
-        //       'compact' = the keyword may appear inside words glued together (specific keywords)
-        //       'word'    = whole word with a few allowed suffixes (generic keywords)
         const matchesVariant = (
             variant,
             minimumConfidence,
@@ -376,20 +408,30 @@ class AutoModManager {
         const manager = this;
         const matched = new Map();
         const sources = new Set();
+        const imageMatched = new Set();
 
         return {
             matched,
             sources,
+            imageMatched,
 
             addMatches(found, source) {
                 for (const [keyword, weight] of found) {
                     matched.set(keyword, weight);
+                    if (source === 'image') imageMatched.add(keyword);
                 }
 
                 if (found.size > 0) sources.add(source);
             },
 
             evaluate(extra = new Map()) {
+                if (
+                    manager.hasInstantBanKeyword(imageMatched) ||
+                    manager.hasInstantBanKeyword(extra)
+                ) {
+                    return true;
+                }
+
                 return manager.meetsThreshold(
                     new Map([...matched, ...extra])
                 );
@@ -475,9 +517,35 @@ class AutoModManager {
 
     async processOcrDetections(message, context, ocrElapsedMs) {
         const userId = message.author.id;
-        const { matched, sources } = context;
+        const { matched, sources, imageMatched } = context;
 
         const allKeywords = [...matched.keys()];
+
+        const instantKeywords = [...imageMatched]
+            .filter(keyword => this.config.instantBanKeywords.includes(keyword));
+
+        if (instantKeywords.length > 0) {
+            const instantLog = [
+                '[AutoMod] Instant-ban keyword read from image',
+                `User: ${message.author.tag} (${userId})`,
+                `Instant-ban keywords: ${instantKeywords.join(', ')}`,
+                `Matched keywords: ${allKeywords.join(', ')}`,
+                `OCR elapsed: ${ocrElapsedMs !== null
+                    ? `${(ocrElapsedMs / 1000).toFixed(2)} seconds`
+                    : 'N/A'}`
+            ].join('\n');
+
+            console.log(instantLog);
+            await this.sendLog(message.guild, instantLog);
+
+            await this.executeBan(message, [
+                `Instant-ban keyword in image (${instantKeywords.join(', ')})`,
+                `Keywords: ${allKeywords.join(', ')}`
+            ]);
+
+            this.userOcrTracker.delete(userId);
+            return true;
+        }
 
         const qualifyingOcrDetection =
             sources.has('image') && this.meetsThreshold(matched);
@@ -670,6 +738,7 @@ class AutoModManager {
         }
 
         const context = this.createScanContext();
+        context.addMatches(this.findTextKeywords(newMessage.content), 'text');
 
         const ocrElapsedMs = await this.scanImageAttachments(
             newMessage,
@@ -708,6 +777,7 @@ class AutoModManager {
             message.mentions.everyone || message.mentionEveryone;
 
         const context = this.createScanContext();
+        context.addMatches(this.findTextKeywords(message.content), 'text');
 
         ocrElapsedMs = await this.scanImageAttachments(message, context);
 
