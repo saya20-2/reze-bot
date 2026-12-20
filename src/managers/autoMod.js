@@ -13,12 +13,16 @@ const OCR_TIMEOUT_MS = 30000;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_PIXELS = 25_000_000;
 const OCR_SIZE = 3000;
+const MIN_OCR_SIZE = 1800;
 const MIN_USEFUL_TEXT_LENGTH = 20;
 const MAX_LOG_CHARS = 1800;
 const CROSSPOST_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const VERBOSE = process.env.AUTOMOD_DEBUG === 'true';
 const execFileAsync = promisify(execFile);
-const OCR_CONFIDENCE = { specific: 40, generic: 65 };
+const OCR_CONFIDENCE = { specific: 40, longSpecific: 30, generic: 65 };
+// Binarisation levels for the inverted banner strip (see pass 3b). Only the darkest pixels,
+// i.e. the logo glyphs, survive, so the photo behind the text stops confusing tesseract.
+const LIGHT_BANNER_THRESHOLDS = [40, 50, 60];
 
 // "$" + 2-5 UPPERCASE letters ($HYPE, $SOL, $BTC). Case-sensitive on purpose, so it has
 // to run on the raw message / OCR text, never on the lowercased copies used for keywords.
@@ -49,12 +53,15 @@ class AutoModManager {
 
             specificKeywords: [
                 'mrbeast',
+                'beast games',
                 'giving away',
                 'promo code',
                 'crypto casino',
                 'claim your reward',
                 'click the link',
                 'usdt',
+                'rakeback',
+                '3,200.00',
                 'nitro',
                 'all-time high',
                 'eth',
@@ -89,6 +96,14 @@ class AutoModManager {
             specificKeywordThreshold: 3,
             patternKeywords: [CASHTAG_KEYWORD],
             instantBanKeywords: ['hyperliquid'],
+            // every keyword in a combo has to be read from the same message's images
+            // (across all of its attachments) for an instant ban
+            instantBanCombos: [
+                ['3,200.00', 'usdt', 'rakeback'],
+                // 'usdt' sits on a phone screen and is often unreadable at Discord
+                // preview resolution, so the pair has to be enough on its own
+                ['rakeback', '3,200.00']
+            ],
             contextualKeywords: [ // only bans in combination w crypto
                 'recap',
                 'total volume',
@@ -115,16 +130,44 @@ class AutoModManager {
 
             keywordAliases: {
                 mrbeast: ['mbeast'],
+                'beast games': [
+                    'beastgames',
+                    'beast oames',
+                    'beast cames',
+                    'beast qames',
+                    'beast g4mes',
+                    'beas7 games'
+                ],
                 'you could have made': ["you could've made"],
                 // tesseract misreads this one on the recap card
-                liquidated: ['ligudated', 'liquidted']
+                liquidated: ['ligudated', 'liquidted'],
+                rakeback: ['rakebaek', 'rakcback', 'rakedack'],
+                '3,200.00': ['32000o', '3200oo'],
+                usdt: ['3200usdt', '3200usot', '3200us0t', '3200usd7']
             },
 
             darkImage: {
                 sampleSize: 96,
-                darkPixelLevel: 70,
-                minDarkFraction: 0.55,
-                maxMeanLuminance: 90
+                darkPixelLevel: 75,
+                brightPixelLevel: 180,
+                minDarkFraction: 0.40,
+                maxMeanLuminance: 120,
+                minMixedDarkFraction: 0.20,
+                minMixedBrightFraction: 0.20,
+                maxMixedMeanLuminance: 165
+            },
+
+            // Matches standalone white X-profile screenshot (input_file_3.png:
+            // mean ~196.8, bright >180 ~0.791, midtones 75..180 ~0.118, dark <75 ~0.092)
+            lightImage: {
+                minMeanLuminance: 175,
+                maxMeanLuminance: 220,
+                minBrightFraction: 0.68,
+                maxMidtoneFraction: 0.22,
+                minDarkFraction: 0.05,
+                instantBanCombos: [
+                    ['mrbeast', 'beast games']
+                ]
             },
 
             ocrConcurrency: Math.max(
@@ -248,6 +291,36 @@ class AutoModManager {
         );
     }
 
+    getMatchedInstantBanCombos(keywords) {
+        return this.config.instantBanCombos.filter(combo =>
+            combo.every(keyword => keywords.has(keyword))
+        );
+    }
+
+    hasInstantBanCombo(keywords) {
+        return this.getMatchedInstantBanCombos(keywords).length > 0;
+    }
+
+    getMatchedLightImageInstantBanCombos(keywords) {
+        return this.config.lightImage.instantBanCombos.filter(combo =>
+            combo.every(keyword => keywords.has(keyword))
+        );
+    }
+
+    hasLightImageInstantBan(keywords) {
+        return this.getMatchedLightImageInstantBanCombos(keywords).length > 0;
+    }
+
+    hasPartialInstantBanCombo(keywords) {
+        return this.config.instantBanCombos.some(combo => {
+            const hits = combo.filter(keyword => keywords.has(keyword));
+            return hits.length > 0 && hits.length < combo.length && (
+                hits.length >= 2 ||
+                hits.some(keyword => keyword !== 'usdt')
+            );
+        });
+    }
+
     // keywords that come from the message text itself (currently only cashtags)
     findTextKeywords(text) {
         const found = new Map();
@@ -315,20 +388,29 @@ class AutoModManager {
                 lines.set(lineKey, []);
             }
 
+            const normalizedWord = rawWord.toLowerCase().replace(/[^a-z0-9]/g, '');
+            if (!normalizedWord) continue;
+
             lines.get(lineKey).push({
-                word: rawWord.toLowerCase().replace(/[^a-z0-9]/g, ''),
+                word: normalizedWord,
                 confidence
             });
         }
 
         const matchesVariant = (
             variant,
-            minimumConfidence,
+            baseConfidence,
+            weight,
             lineWords,
             mode
         ) => {
             const target = variant.toLowerCase().replace(/[^a-z0-9]/g, '');
             if (!target) return false;
+
+            const minimumConfidence =
+                weight === 2 && target.length >= 6
+                    ? Math.min(baseConfidence, OCR_CONFIDENCE.longSpecific)
+                    : baseConfidence;
 
             if (mode === 'exact') {
                 return lineWords.some(token =>
@@ -370,11 +452,21 @@ class AutoModManager {
             return false;
         };
 
+        const lineList = [...lines.values()];
+        const adjacentLinePairs = [];
+
+        for (let i = 0; i < lineList.length - 1; i++) {
+            adjacentLinePairs.push([
+                ...lineList[i],
+                ...lineList[i + 1]
+            ]);
+        }
+
         for (const [keyword, weight] of [
             ...this.config.specificKeywords.map(keyword => [keyword, 2]),
             ...this.config.genericKeywords.map(keyword => [keyword, 1])
         ]) {
-            const minimumConfidence = weight === 2
+            const baseConfidence = weight === 2
                 ? OCR_CONFIDENCE.specific
                 : OCR_CONFIDENCE.generic;
 
@@ -387,11 +479,16 @@ class AutoModManager {
                 ...(this.config.keywordAliases[keyword] || [])
             ];
 
-            const hit = [...lines.values()].some(lineWords =>
+            const candidates = keyword.includes(' ')
+                ? [...lineList, ...adjacentLinePairs]
+                : lineList;
+
+            const hit = candidates.some(lineWords =>
                 variants.some(variant =>
                     matchesVariant(
                         variant,
-                        minimumConfidence,
+                        baseConfidence,
+                        weight,
                         lineWords,
                         mode
                     )
@@ -409,11 +506,15 @@ class AutoModManager {
         const matched = new Map();
         const sources = new Set();
         const imageMatched = new Set();
+        const instantBanCombos = [];
+        const instantBanTriggers = [];
 
         return {
             matched,
             sources,
             imageMatched,
+            instantBanCombos,
+            instantBanTriggers,
 
             addMatches(found, source) {
                 for (const [keyword, weight] of found) {
@@ -424,12 +525,40 @@ class AutoModManager {
                 if (found.size > 0) sources.add(source);
             },
 
-            evaluate(extra = new Map()) {
+            addInstantBanCombo(combo) {
+                const key = combo.join('+');
+                if (!instantBanCombos.some(existing => existing.join('+') === key)) {
+                    instantBanCombos.push(combo);
+                }
+            },
+
+            addInstantBanTrigger(trigger) {
+                if (!instantBanTriggers.includes(trigger)) {
+                    instantBanTriggers.push(trigger);
+                }
+            },
+
+            evaluate(extra = new Map(), options = {}) {
                 if (
                     manager.hasInstantBanKeyword(imageMatched) ||
-                    manager.hasInstantBanKeyword(extra)
+                    manager.hasInstantBanKeyword(extra) ||
+                    instantBanCombos.length > 0 ||
+                    instantBanTriggers.length > 0 ||
+                    manager.hasInstantBanCombo(
+                        new Set([...imageMatched, ...extra.keys()])
+                    ) ||
+                    (options.isLightScreenshot && manager.hasLightImageInstantBan(extra))
                 ) {
                     return true;
+                }
+
+                if (
+                    extra.size > 0 && (
+                        manager.hasPartialInstantBanCombo(extra) ||
+                        (options.isLightScreenshot && !manager.hasLightImageInstantBan(extra))
+                    )
+                ) {
+                    return false;
                 }
 
                 return manager.meetsThreshold(
@@ -479,14 +608,18 @@ class AutoModManager {
             const imageStats = await this.analyzeImage(buffer)
                 .catch(() => null);
 
-            const darkScreenshot = imageStats
+            const isDarkScreenshot = imageStats
                 ? this.looksLikeDarkScreenshot(imageStats)
                 : false;
 
-            if (!darkScreenshot) {
+            const isLightScreenshot = imageStats
+                ? this.looksLikeLightScreenshot(imageStats)
+                : false;
+
+            if (!isDarkScreenshot && !isLightScreenshot) {
                 if (VERBOSE && imageStats) {
                     console.log(
-                        `[AutoMod] Skipped image from ${message.author.tag}: not a dark screenshot (mean ${imageStats.mean.toFixed(0)}, dark ${imageStats.darkFraction.toFixed(2)})`
+                        `[AutoMod] Skipped image from ${message.author.tag}: did not match dark/light/UI screenshot thresholds (mean ${imageStats.mean.toFixed(0)}, dark ${imageStats.darkFraction.toFixed(2)}, mid ${imageStats.midtoneFraction.toFixed(2)}, bright ${imageStats.brightFraction.toFixed(2)})`
                     );
                 }
                 continue;
@@ -494,7 +627,8 @@ class AutoModManager {
 
             const ocrResult = await this.runOCR(
                 buffer,
-                context.evaluate
+                extra => context.evaluate(extra, { isLightScreenshot }),
+                { isLightScreenshot }
             );
             const found = ocrResult?.keywords || new Map();
 
@@ -504,6 +638,16 @@ class AutoModManager {
             );
 
             context.addMatches(found, 'image');
+
+            for (const combo of this.getMatchedInstantBanCombos(context.imageMatched)) {
+                context.addInstantBanCombo(combo);
+            }
+
+            if (isLightScreenshot) {
+                for (const combo of this.getMatchedLightImageInstantBanCombos(found)) {
+                    context.addInstantBanTrigger(`light screenshot + ${combo.join(' + ')}`);
+                }
+            }
 
             if (found.size > 0) {
                 console.log(
@@ -517,18 +661,35 @@ class AutoModManager {
 
     async processOcrDetections(message, context, ocrElapsedMs) {
         const userId = message.author.id;
-        const { matched, sources, imageMatched } = context;
+        const {
+            matched,
+            sources,
+            imageMatched,
+            instantBanCombos,
+            instantBanTriggers
+        } = context;
 
         const allKeywords = [...matched.keys()];
 
         const instantKeywords = [...imageMatched]
             .filter(keyword => this.config.instantBanKeywords.includes(keyword));
 
-        if (instantKeywords.length > 0) {
+        if (
+            instantKeywords.length > 0 ||
+            instantBanCombos.length > 0 ||
+            instantBanTriggers.length > 0
+        ) {
+            const comboDescriptions = instantBanCombos.map(combo => combo.join(' + '));
+            const triggers = [
+                ...instantKeywords,
+                ...comboDescriptions,
+                ...instantBanTriggers
+            ];
+
             const instantLog = [
-                '[AutoMod] Instant-ban keyword read from image',
+                '[AutoMod] Instant-ban keyword/combo read from image',
                 `User: ${message.author.tag} (${userId})`,
-                `Instant-ban keywords: ${instantKeywords.join(', ')}`,
+                `Instant-ban triggers: ${triggers.join(', ')}`,
                 `Matched keywords: ${allKeywords.join(', ')}`,
                 `OCR elapsed: ${ocrElapsedMs !== null
                     ? `${(ocrElapsedMs / 1000).toFixed(2)} seconds`
@@ -539,7 +700,7 @@ class AutoModManager {
             await this.sendLog(message.guild, instantLog);
 
             await this.executeBan(message, [
-                `Instant-ban keyword in image (${instantKeywords.join(', ')})`,
+                `Instant-ban trigger in image (${triggers.join(', ')})`,
                 `Keywords: ${allKeywords.join(', ')}`
             ]);
 
@@ -850,7 +1011,7 @@ class AutoModManager {
         }
     }
 
-    runOCR(buffer, evaluate) {
+    runOCR(buffer, evaluate, options = {}) {
         if (this.pendingOcr >= this.config.maxPendingOcrJobs) {
             console.warn(
                 '[AutoMod] OCR backlog is full, skipping this image'
@@ -863,7 +1024,7 @@ class AutoModManager {
         return new Promise(resolve => {
             this.ocrQueue.push(async () => {
                 try {
-                    resolve(await this.ocrImage(buffer, evaluate));
+                    resolve(await this.ocrImage(buffer, evaluate, options));
                 } catch (error) {
                     console.error('[AutoMod] Native OCR Error:', error);
                     resolve(null);
@@ -900,7 +1061,11 @@ class AutoModManager {
     }
 
     async analyzeImage(buffer) {
-        const { sampleSize, darkPixelLevel } = this.config.darkImage;
+        const {
+            sampleSize,
+            darkPixelLevel,
+            brightPixelLevel
+        } = this.config.darkImage;
 
         const { data } = await sharp(buffer, {
             failOn: 'none',
@@ -915,23 +1080,61 @@ class AutoModManager {
 
         let sum = 0;
         let dark = 0;
+        let bright = 0;
+        let midtone = 0;
 
         for (const value of data) {
             sum += value;
             if (value < darkPixelLevel) dark++;
+            else if (value > brightPixelLevel) bright++;
+            else midtone++;
         }
 
         return {
             mean: sum / data.length,
-            darkFraction: dark / data.length
+            darkFraction: dark / data.length,
+            brightFraction: bright / data.length,
+            midtoneFraction: midtone / data.length
         };
     }
 
     looksLikeDarkScreenshot(stats) {
-        const { minDarkFraction, maxMeanLuminance } = this.config.darkImage;
+        const {
+            minDarkFraction,
+            maxMeanLuminance,
+            minMixedDarkFraction,
+            minMixedBrightFraction,
+            maxMixedMeanLuminance
+        } = this.config.darkImage;
 
-        return stats.darkFraction >= minDarkFraction &&
+        const isDark =
+            stats.darkFraction >= minDarkFraction &&
             stats.mean <= maxMeanLuminance;
+
+        const isMixedUi =
+            stats.darkFraction >= minMixedDarkFraction &&
+            stats.brightFraction >= minMixedBrightFraction &&
+            stats.mean <= maxMixedMeanLuminance;
+
+        return isDark || isMixedUi;
+    }
+
+    looksLikeLightScreenshot(stats) {
+        const {
+            minMeanLuminance,
+            maxMeanLuminance,
+            minBrightFraction,
+            maxMidtoneFraction,
+            minDarkFraction
+        } = this.config.lightImage;
+
+        return (
+            stats.mean >= minMeanLuminance &&
+            stats.mean <= maxMeanLuminance &&
+            stats.brightFraction >= minBrightFraction &&
+            stats.midtoneFraction <= maxMidtoneFraction &&
+            stats.darkFraction >= minDarkFraction
+        );
     }
 
     async downloadImage(imageUrl) {
@@ -967,7 +1170,113 @@ class AutoModManager {
         return Buffer.concat(chunks);
     }
 
-    async ocrImage(buffer, evaluate) {
+    async buildContrastGrayscaleInput(source) {
+        const { data, info } = await source.clone()
+            .flatten({ background: '#ffffff' })
+            .removeAlpha()
+            .raw()
+            .toBuffer({ resolveWithObject: true });
+
+        if (info.channels < 3) {
+            return sharp(data, {
+                raw: {
+                    width: info.width,
+                    height: info.height,
+                    channels: info.channels
+                }
+            }).grayscale();
+        }
+
+        const pixelCount = info.width * info.height;
+        const gray = new Uint8Array(pixelCount);
+
+        for (let i = 0, p = 0; i < pixelCount; i++, p += info.channels) {
+            const r = data[p];
+            const g = data[p + 1];
+            const b = data[p + 2];
+            const minChannel = Math.min(r, g, b);
+            const luma = (77 * r + 150 * g + 29 * b) >> 8;
+            gray[i] = Math.round(0.7 * minChannel + 0.3 * luma);
+        }
+
+        return sharp(gray, {
+            raw: {
+                width: info.width,
+                height: info.height,
+                channels: 1
+            }
+        });
+    }
+
+    async buildInvertedBannerInput(source, width, height) {
+        const bannerHeight = Math.max(32, Math.round(height * 0.24));
+        const { data, info } = await source.clone()
+            .flatten({ background: '#ffffff' })
+            .extract({ left: 0, top: 0, width, height: bannerHeight })
+            .removeAlpha()
+            .raw()
+            .toBuffer({ resolveWithObject: true });
+
+        const pixelCount = info.width * info.height;
+        const inverted = new Uint8Array(pixelCount);
+
+        if (info.channels < 3) {
+            for (let i = 0; i < pixelCount; i++) {
+                inverted[i] = 255 - data[i];
+            }
+        } else {
+            for (let i = 0, p = 0; i < pixelCount; i++, p += info.channels) {
+                const r = data[p];
+                const g = data[p + 1];
+                inverted[i] = 255 - Math.min(r, g);
+            }
+        }
+
+        const scaleWidth = Math.min(
+            OCR_SIZE,
+            Math.max(MIN_OCR_SIZE, info.width * 5)
+        );
+
+        const upscaled = sharp(inverted, {
+            raw: {
+                width: info.width,
+                height: info.height,
+                channels: 1
+            }
+        })
+            .resize({
+                width: scaleWidth,
+                fit: 'inside',
+                withoutEnlargement: false,
+                kernel: 'lanczos3'
+            })
+            .sharpen({ sigma: 1.5, m1: 0.5, m2: 2.5 })
+            .linear(1.4, -40);
+
+        const fullStrip = await upscaled.clone().png().toBuffer();
+        const stripMeta = await sharp(fullStrip).metadata();
+        const rightLeft = Math.floor(stripMeta.width * 0.38);
+        const rightWidth = Math.min(
+            stripMeta.width - rightLeft,
+            Math.ceil(stripMeta.width * 0.57)
+        );
+
+        const rightBanner = rightWidth > 32
+            ? await sharp(fullStrip)
+                .extract({
+                    left: rightLeft,
+                    top: 0,
+                    width: rightWidth,
+                    height: stripMeta.height
+                })
+                .png()
+                .toBuffer()
+            : null;
+
+        return { fullStrip, rightBanner };
+    }
+
+    async ocrImage(buffer, evaluate, options = {}) {
         const source = sharp(buffer, {
             failOn: 'none',
             limitInputPixels: MAX_PIXELS
@@ -987,16 +1296,24 @@ class AutoModManager {
             throw new Error('Image dimensions exceed processing limits');
         }
 
-        const prepared = await source.clone()
-            .flatten({ background: '#ffffff' })
+        const maxDim = Math.max(metadata.width, metadata.height);
+        const targetSize = Math.min(
+            OCR_SIZE,
+            Math.max(MIN_OCR_SIZE, maxDim * 6)
+        );
+
+        const grayscaleSource = await this.buildContrastGrayscaleInput(source);
+
+        const prepared = await grayscaleSource
             .resize({
-                width: OCR_SIZE,
-                height: OCR_SIZE,
+                width: targetSize,
+                height: targetSize,
                 fit: 'inside',
                 withoutEnlargement: false,
                 kernel: 'lanczos3'
             })
-            .grayscale()
+            .clahe({ width: 100, height: 100, maxSlope: 3 })
+            .sharpen({ sigma: 1.5, m1: 0.5, m2: 2.5 })
             .normalize()
             .png()
             .toBuffer();
@@ -1123,13 +1440,99 @@ class AutoModManager {
             if (isConclusive()) return result();
         }
 
-        // Pass 3: thresholded whole image if little text was recognized.
+        // Pass 3: negated whole image for white-on-dark UI labels (e.g. Rakeback).
+        const negated = await sharp(prepared)
+            .negate()
+            .png()
+            .toBuffer();
+
+        recordResult(
+            await safeRecognize(negated, 11, 'full-negated'),
+            'full-negated',
+            11
+        );
+
+        if (isConclusive()) return result();
+
+        // Pass 3b: isolated color-inverted banner pass for light-UI screenshots (e.g. BEAST GAMES).
+        if (options.isLightScreenshot) {
+            const { fullStrip, rightBanner } = await this.buildInvertedBannerInput(
+                source,
+                metadata.width,
+                metadata.height
+            );
+
+            if (rightBanner) {
+                recordResult(
+                    await safeRecognize(rightBanner, 6, 'banner-right'),
+                    'banner-right',
+                    6
+                );
+
+                if (isConclusive()) return result();
+            }
+
+            recordResult(
+                await safeRecognize(fullStrip, 11, 'banner-full'),
+                'banner-full',
+                11
+            );
+
+            if (isConclusive()) return result();
+
+            // The plain strips usually fail when the logo sits on a busy photo, so retry
+            // them binarised at a few levels.
+            for (const level of LIGHT_BANNER_THRESHOLDS) {
+                for (const [name, strip] of [
+                    ['banner-right', rightBanner],
+                    ['banner-full', fullStrip]
+                ]) {
+                    if (!strip) continue;
+
+                    const binary = await sharp(strip)
+                        .threshold(level)
+                        .png()
+                        .toBuffer();
+
+                    recordResult(
+                        await safeRecognize(binary, 11, `${name}-thr${level}`),
+                        `${name}-thr${level}`,
+                        11
+                    );
+
+                    if (isConclusive()) return result();
+                }
+            }
+        }
+
+        // Pass 4: slight deskew passes if partial combo keywords hit or little text read.
+        if (
+            this.hasPartialInstantBanCombo(detectedKeywords) ||
+            results.join('').trim().length < MIN_USEFUL_TEXT_LENGTH
+        ) {
+            for (const angle of [15, -15]) {
+                const rotated = await sharp(prepared)
+                    .rotate(angle, { background: '#ffffff' })
+                    .png()
+                    .toBuffer();
+
+                recordResult(
+                    await safeRecognize(rotated, 11, `rotated-${angle}`),
+                    `rotated-${angle}`,
+                    11
+                );
+
+                if (isConclusive()) return result();
+            }
+        }
+
+        // Pass 5: thresholded whole image if little text was recognized.
         if (
             results.join('').trim().length <
             MIN_USEFUL_TEXT_LENGTH
         ) {
             const thresholded = await sharp(prepared)
-                .threshold(160)
+                .threshold(135)
                 .png()
                 .toBuffer();
 
