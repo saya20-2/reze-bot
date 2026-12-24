@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const ModMailManager = require('./managers/modMail');
 const AutoModManager = require('./managers/autoMod');
+const MessageIndex = require('./managers/messageIndex');
 const callResponseCooldown = new Map();
 const defaultActivity = () => ({
     name: process.env.NODE_ENV === 'production'
@@ -24,7 +25,7 @@ class MyBot extends Client {
                 GatewayIntentBits.GuildPresences,
                 GatewayIntentBits.GuildMembers
             ],
-            partials: [Partials.Channel],
+            partials: [Partials.Channel, Partials.Message],
             presence: {activities: [defaultActivity()]}
         });
 
@@ -33,6 +34,9 @@ class MyBot extends Client {
         this.modMailManager = this.modmail;
         this.lavalinkManager = new LavalinkManager(this);
         this.autoMod = new AutoModManager(this);
+        this.messageIndex = new MessageIndex(
+            path.join(__dirname, '..', 'data', 'message-index.json')
+        );
         this.on('shardReady', () => this.updatePresence(true));
         this.on('shardResume', () => this.updatePresence(true));
         
@@ -76,16 +80,31 @@ class MyBot extends Client {
     this.applyPresence(true);
     setInterval(() => this.applyPresence(true), 3600000).unref();
 
-    let lastTick = Date.now();
+    let lastTick = performance.now();
     setInterval(() => {
         const now = Date.now();
         const lag = now - lastTick - 1000;
         lastTick = now;
-        if (lag > 500) console.warn(`[Loop] Event loop was blocked for ~${lag}ms`);
+        if (lag > 1000) console.warn(`[Loop] Event loop was blocked for ~${lag}ms`);
     }, 1000).unref();
 });
 
     this.on('interactionCreate', async (interaction) => {
+        if (interaction.isAutocomplete()) {
+            const command = this.commands.get(interaction.commandName);
+            if (!command?.autocomplete) return;
+
+            try {
+                await command.autocomplete(interaction);
+            } catch (error) {
+                console.error(
+                    `Autocomplete Error (${interaction.commandName}):`,
+                    error
+                );
+            }
+            return;
+        }
+
         if (!interaction.isChatInputCommand()) return;
 
         const command = this.commands.get(interaction.commandName);
@@ -111,6 +130,7 @@ class MyBot extends Client {
     });
 
     this.on('messageCreate', async (message) => {
+        this.messageIndex.record(message);
         await this.autoMod.handleMessage(message);
         if (message.author.bot) return;
         const callResponse = {
@@ -145,6 +165,13 @@ class MyBot extends Client {
         if (message.guild === null) {
             this.modmail.handleDM(message);
         }
+    });
+
+    // Scammers post text-only messages, then edit them to add scam images;
+    // rescan edits so image-adding edits are caught too.
+    this.on('messageUpdate', async (oldMessage, newMessage) => {
+        this.messageIndex.recordUpdate(newMessage);
+        await this.autoMod.handleMessageUpdate(oldMessage, newMessage);
     });
 }
 }
