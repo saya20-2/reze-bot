@@ -10,6 +10,7 @@ const { PermissionFlagsBits } = require('discord.js');
 const EXCLUDED_ASPECT_RATIOS = [16 / 9];
 const ASPECT_RATIO_TOLERANCE = 0.01;
 const OCR_TIMEOUT_MS = 30000;
+const FFPROBE_TIMEOUT_MS = 10000;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_PIXELS = 25_000_000;
 const OCR_SIZE = 3000;
@@ -50,6 +51,7 @@ class AutoModManager {
             oldEditThreshold: 5,
             oldEditWindowMs: 30 * 60 * 1000,
             oldEditAlertCooldownMs: 60 * 60 * 1000,
+            editWebpBanThreshold: 2,
 
             specificKeywords: [
                 'mrbeast',
@@ -190,7 +192,8 @@ class AutoModManager {
 
             linkSpamChannelThreshold: 3,
             linkSpamWindowMs: 5 * 60 * 1000,
-            tesseractBinary: process.env.TESSERACT_BINARY || 'tesseract'
+            tesseractBinary: process.env.TESSERACT_BINARY || 'tesseract',
+            ffprobeBinary: process.env.FFPROBE_BINARY || 'ffprobe'
         };
     }
 
@@ -568,7 +571,77 @@ class AutoModManager {
         };
     }
 
-    async scanImageAttachments(message, context, attachments = null) {
+    isWebpAttachment(attachment) {
+        const contentType = (attachment?.contentType || '').toLowerCase();
+        const name = (attachment?.name || '').toLowerCase();
+        const url = (attachment?.url || '').toLowerCase();
+
+        return (
+            contentType.includes('image/webp') ||
+            /\.webp(?:$|\?)/i.test(name) ||
+            /\.webp(?:$|\?)/i.test(url)
+        );
+    }
+
+    async matchesUnsupportedAnimatedWebpFfprobe(buffer) {
+        const tempFilePath = path.join(
+            os.tmpdir(),
+            `automod_probe_${crypto.randomUUID()}.webp`
+        );
+
+        try {
+            await fs.writeFile(tempFilePath, buffer);
+
+            let stdout = '';
+            let stderr = '';
+
+            try {
+                const result = await execFileAsync(
+                    this.config.ffprobeBinary,
+                    [tempFilePath],
+                    {
+                        timeout: FFPROBE_TIMEOUT_MS,
+                        maxBuffer: 2 * 1024 * 1024,
+                        encoding: 'utf8'
+                    }
+                );
+                stdout = result.stdout || '';
+                stderr = result.stderr || '';
+            } catch (error) {
+                if (error.code === 'ENOENT') {
+                    console.warn(
+                        `[AutoMod] ffprobe binary not found (${this.config.ffprobeBinary})`
+                    );
+                    return false;
+                }
+                stdout = error.stdout || '';
+                stderr = error.stderr || '';
+            }
+
+            const output = `${stdout}\n${stderr}`;
+
+            const hasAnimChunk = /skipping unsupported chunk:\s*ANIM/i.test(output);
+            const hasAnmfChunk = /skipping unsupported chunk:\s*ANMF/i.test(output);
+            const hasMissingImageData = /image data not found/i.test(output);
+            const hasWebpPipe =
+                /Input #\d+,\s*webp_pipe/i.test(output) ||
+                /Video:\s*webp,\s*none/i.test(output);
+
+            return (
+                hasAnimChunk &&
+                hasAnmfChunk &&
+                hasMissingImageData &&
+                hasWebpPipe
+            );
+        } catch (error) {
+            console.warn('[AutoMod] ffprobe check failed:', error.message);
+            return false;
+        } finally {
+            await fs.unlink(tempFilePath).catch(() => {});
+        }
+    }
+
+    async scanImageAttachments(message, context, attachments = null, options = {}) {
         if (!message.member) return null;
 
         const targets = attachments
@@ -578,9 +651,11 @@ class AutoModManager {
         if (targets.length === 0) return null;
 
         let ocrElapsedMs = null;
+        let suspectEditWebpCount = 0;
 
         for (const attachment of targets) {
-            if (!this.isImage(attachment.contentType)) continue;
+            const isWebp = this.isWebpAttachment(attachment);
+            if (!this.isImage(attachment.contentType) && !isWebp) continue;
             if (attachment.size > MAX_IMAGE_BYTES) continue;
             if (context.evaluate()) break;
 
@@ -623,6 +698,26 @@ class AutoModManager {
                     );
                 }
                 continue;
+            }
+
+            if (options.isEdit && isWebp && isDarkScreenshot) {
+                const matchesFfprobe =
+                    await this.matchesUnsupportedAnimatedWebpFfprobe(buffer);
+
+                if (matchesFfprobe) {
+                    suspectEditWebpCount++;
+
+                    if (suspectEditWebpCount >= this.config.editWebpBanThreshold) {
+                        context.addInstantBanTrigger(
+                            `message edited to include ${suspectEditWebpCount} dark animated .webp attachments (unsupported ANIM/ANMF)`
+                        );
+                        ocrElapsedMs = Math.max(
+                            0,
+                            Date.now() - (message.createdTimestamp || Date.now())
+                        );
+                        break;
+                    }
+                }
             }
 
             const ocrResult = await this.runOCR(
@@ -687,10 +782,10 @@ class AutoModManager {
             ];
 
             const instantLog = [
-                '[AutoMod] Instant-ban keyword/combo read from image',
+                '[AutoMod] Instant-ban trigger detected in image/edit',
                 `User: ${message.author.tag} (${userId})`,
                 `Instant-ban triggers: ${triggers.join(', ')}`,
-                `Matched keywords: ${allKeywords.join(', ')}`,
+                `Matched keywords: ${allKeywords.join(', ') || 'none'}`,
                 `OCR elapsed: ${ocrElapsedMs !== null
                     ? `${(ocrElapsedMs / 1000).toFixed(2)} seconds`
                     : 'N/A'}`
@@ -699,10 +794,14 @@ class AutoModManager {
             console.log(instantLog);
             await this.sendLog(message.guild, instantLog);
 
-            await this.executeBan(message, [
-                `Instant-ban trigger in image (${triggers.join(', ')})`,
-                `Keywords: ${allKeywords.join(', ')}`
-            ]);
+            const banReasons = [
+                `Instant-ban trigger in image (${triggers.join(', ')})`
+            ];
+            if (allKeywords.length > 0) {
+                banReasons.push(`Keywords: ${allKeywords.join(', ')}`);
+            }
+
+            await this.executeBan(message, banReasons);
 
             this.userOcrTracker.delete(userId);
             return true;
@@ -885,7 +984,7 @@ class AutoModManager {
 
         const newlyAddedImages = [...newMessage.attachments.values()]
             .filter(attachment =>
-                this.isImage(attachment.contentType) &&
+                (this.isImage(attachment.contentType) || this.isWebpAttachment(attachment)) &&
                 (!previousAttachments ||
                     !previousAttachments.has(attachment.id))
             );
@@ -904,7 +1003,8 @@ class AutoModManager {
         const ocrElapsedMs = await this.scanImageAttachments(
             newMessage,
             context,
-            newlyAddedImages
+            newlyAddedImages,
+            { isEdit: true }
         );
 
         await this.processOcrDetections(newMessage, context, ocrElapsedMs);
