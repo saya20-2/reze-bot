@@ -641,23 +641,12 @@ class AutoModManager {
         }
     }
 
-    async scanImageAttachments(message, context, attachments = null, options = {}) {
-        if (!message.member) return null;
-
-        const targets = attachments
-            ? [...attachments]
-            : [...message.attachments.values()];
-
-        if (targets.length === 0) return null;
-
-        let ocrElapsedMs = null;
-        let suspectEditWebpCount = 0;
+    async countSuspectEditWebps(message, targets, prefetched) {
+        let suspect = 0;
 
         for (const attachment of targets) {
-            const isWebp = this.isWebpAttachment(attachment);
-            if (!this.isImage(attachment.contentType) && !isWebp) continue;
+            if (!this.isWebpAttachment(attachment)) continue;
             if (attachment.size > MAX_IMAGE_BYTES) continue;
-            if (context.evaluate()) break;
 
             let buffer;
 
@@ -669,6 +658,75 @@ class AutoModManager {
                     error.message
                 );
                 continue;
+            }
+
+            prefetched.set(attachment, buffer);
+
+            if (await this.hasExcludedAspectRatio(buffer)) continue;
+
+            const imageStats = await this.analyzeImage(buffer)
+                .catch(() => null);
+
+            if (!imageStats || !this.looksLikeDarkScreenshot(imageStats)) continue;
+
+            if (!(await this.matchesUnsupportedAnimatedWebpFfprobe(buffer))) continue;
+
+            suspect++;
+
+            if (suspect >= this.config.editWebpBanThreshold) break;
+        }
+
+        return suspect;
+    }
+
+    async scanImageAttachments(message, context, attachments = null, options = {}) {
+        if (!message.member) return null;
+
+        const targets = attachments
+            ? [...attachments]
+            : [...message.attachments.values()];
+
+        if (targets.length === 0) return null;
+
+        let ocrElapsedMs = null;
+        const prefetched = new Map();
+
+        // Runs for new messages and edits alike.
+        const suspectCount = await this.countSuspectEditWebps(
+            message,
+            targets,
+            prefetched
+        );
+
+        if (suspectCount >= this.config.editWebpBanThreshold) {
+            context.addInstantBanTrigger(
+                `${options.isEdit ? 'message edited to include' : 'message includes'} ${suspectCount} dark animated .webp attachments (unsupported ANIM/ANMF)`
+            );
+
+            return Math.max(
+                0,
+                Date.now() - (message.createdTimestamp || Date.now())
+            );
+        }
+
+        for (const attachment of targets) {
+            const isWebp = this.isWebpAttachment(attachment);
+            if (!this.isImage(attachment.contentType) && !isWebp) continue;
+            if (attachment.size > MAX_IMAGE_BYTES) continue;
+            if (context.evaluate()) break;
+
+            let buffer = prefetched.get(attachment);
+
+            if (!buffer) {
+                try {
+                    buffer = await this.downloadImage(attachment.url);
+                } catch (error) {
+                    console.error(
+                        '[AutoMod] Image download error:',
+                        error.message
+                    );
+                    continue;
+                }
             }
 
             if (await this.hasExcludedAspectRatio(buffer)) {
@@ -698,26 +756,6 @@ class AutoModManager {
                     );
                 }
                 continue;
-            }
-
-            if (options.isEdit && isWebp && isDarkScreenshot) {
-                const matchesFfprobe =
-                    await this.matchesUnsupportedAnimatedWebpFfprobe(buffer);
-
-                if (matchesFfprobe) {
-                    suspectEditWebpCount++;
-
-                    if (suspectEditWebpCount >= this.config.editWebpBanThreshold) {
-                        context.addInstantBanTrigger(
-                            `message edited to include ${suspectEditWebpCount} dark animated .webp attachments (unsupported ANIM/ANMF)`
-                        );
-                        ocrElapsedMs = Math.max(
-                            0,
-                            Date.now() - (message.createdTimestamp || Date.now())
-                        );
-                        break;
-                    }
-                }
             }
 
             const ocrResult = await this.runOCR(
